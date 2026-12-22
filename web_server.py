@@ -9,10 +9,14 @@ server-side environment variable.
 from __future__ import annotations
 
 import cgi
+import hmac
 import os
 import shutil
 import tempfile
+import threading
+import time
 import uuid
+from collections import defaultdict, deque
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -31,6 +35,21 @@ HOST = os.environ.get("HOST", "127.0.0.1")
 PORT = int(os.environ.get("PORT", "8000"))
 MAX_UPLOAD_MB = int(os.environ.get("MAX_UPLOAD_MB", "120"))
 WORK_DIR = Path(os.environ.get("WORK_DIR", Path(tempfile.gettempdir()) / "subtitle_web_jobs")).resolve()
+RATE_LIMIT_REQUESTS = max(1, int(os.environ.get("RATE_LIMIT_REQUESTS", "5")))
+RATE_LIMIT_WINDOW_SECONDS = max(1, int(os.environ.get("RATE_LIMIT_WINDOW_SECONDS", "3600")))
+ALLOWED_EXTENSIONS = {
+    ".mp4", ".mov", ".m4v", ".webm", ".mkv", ".avi", ".mpeg", ".mpg",
+    ".wmv", ".flv", ".3gp", ".mp3", ".wav", ".m4a", ".flac", ".aac",
+    ".ogg", ".opus", ".wma",
+}
+ALLOWED_CONTENT_TYPES = {
+    "application/ogg", "audio/aac", "audio/flac", "audio/mpeg",
+    "audio/mp4", "audio/ogg", "audio/opus", "audio/wav", "audio/webm",
+    "audio/x-flac", "audio/x-m4a", "audio/x-ms-wma", "audio/x-wav",
+    "video/3gpp", "video/avi", "video/mp4", "video/mpeg",
+    "video/quicktime", "video/webm", "video/x-flv", "video/x-m4v",
+    "video/x-matroska", "video/x-ms-wmv", "video/x-msvideo",
+}
 
 
 INDEX_HTML = """<!doctype html>
@@ -189,6 +208,10 @@ INDEX_HTML = """<!doctype html>
           <label for="media">影片或音訊</label>
           <input id="media" name="media" type="file" accept="video/*,audio/*" required>
 
+          <label for="access_token">存取密碼</label>
+          <input id="access_token" name="access_token" type="password" autocomplete="current-password">
+          <div class="hint">公開部署必須設定 WEB_ACCESS_TOKEN，並在此輸入相同密碼；本機使用可留空。</div>
+
           <label for="mode">模式</label>
           <select id="mode" name="mode">
             <option value="broadcast" selected>廣播講話聲音</option>
@@ -213,8 +236,60 @@ INDEX_HTML = """<!doctype html>
 
 
 def safe_filename(name: str, fallback: str) -> str:
-    cleaned = "".join(ch if ch.isalnum() or ch in "._- " else "_" for ch in name).strip()
-    return cleaned or fallback
+    basename = name.replace("\\", "/").rsplit("/", 1)[-1]
+    cleaned = "".join(ch if ch.isalnum() or ch in "._- " else "_" for ch in basename).strip(" .")
+    if not cleaned or cleaned in {".", ".."}:
+        return fallback
+    return cleaned[:180]
+
+
+def validate_upload(filename: str, content_type: str | None) -> str:
+    safe_name = safe_filename(filename, "")
+    extension = Path(safe_name).suffix.lower()
+    if extension not in ALLOWED_EXTENSIONS:
+        raise SubtitleError("不支援的檔案類型，請上傳影片或音訊檔。")
+    normalized_type = (content_type or "").split(";", 1)[0].strip().lower()
+    if normalized_type and normalized_type not in ALLOWED_CONTENT_TYPES:
+        raise SubtitleError("檔案內容類型不在允許清單中。")
+    return safe_name
+
+
+def configured_access_token() -> str:
+    return os.environ.get("WEB_ACCESS_TOKEN", "")
+
+
+def is_loopback_host(host: str) -> bool:
+    return host in {"127.0.0.1", "::1", "localhost"}
+
+
+def token_is_valid(supplied: str | None) -> bool:
+    expected = configured_access_token()
+    if not expected:
+        # Local-only use may omit a token; public binds fail closed.
+        return is_loopback_host(HOST)
+    return bool(supplied) and hmac.compare_digest(supplied, expected)
+
+
+class RateLimiter:
+    def __init__(self, limit: int, window_seconds: int) -> None:
+        self.limit = limit
+        self.window_seconds = window_seconds
+        self._events: dict[str, deque[float]] = defaultdict(deque)
+        self._lock = threading.Lock()
+
+    def allow(self, key: str, now: float | None = None) -> bool:
+        current = time.monotonic() if now is None else now
+        with self._lock:
+            events = self._events[key]
+            while events and events[0] <= current - self.window_seconds:
+                events.popleft()
+            if len(events) >= self.limit:
+                return False
+            events.append(current)
+            return True
+
+
+RATE_LIMITER = RateLimiter(RATE_LIMIT_REQUESTS, RATE_LIMIT_WINDOW_SECONDS)
 
 
 def render_index() -> bytes:
@@ -246,12 +321,40 @@ class SubtitleWebHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             self.send_text_error(HTTPStatus.INTERNAL_SERVER_ERROR, f"Unexpected error: {exc}")
 
+    def client_key(self) -> str:
+        if os.environ.get("TRUST_PROXY_HEADERS") == "1":
+            forwarded = self.headers.get("X-Forwarded-For", "").split(",", 1)[0].strip()
+            if forwarded:
+                return forwarded
+        return self.client_address[0]
+
+    def header_token(self) -> str:
+        authorization = self.headers.get("Authorization", "")
+        if authorization.lower().startswith("bearer "):
+            return authorization[7:].strip()
+        return self.headers.get("X-Access-Token", "").strip()
+
     def handle_convert(self) -> None:
+        if not RATE_LIMITER.allow(self.client_key()):
+            self.send_text_error(HTTPStatus.TOO_MANY_REQUESTS, "請求太頻繁，請稍後再試。")
+            return
+
         api_key = os.environ.get("GOOGLE_API_KEY") or os.environ.get("GEMINI_API_KEY") or ""
         if not api_key:
             raise SubtitleError("Server is missing GOOGLE_API_KEY or GEMINI_API_KEY.")
+        if not configured_access_token() and not is_loopback_host(HOST):
+            self.send_text_error(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                "公開部署尚未設定 WEB_ACCESS_TOKEN，已拒絕轉換請求。",
+            )
+            return
 
-        content_length = int(self.headers.get("Content-Length", "0"))
+        try:
+            content_length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            raise SubtitleError("Invalid Content-Length header.")
+        if content_length <= 0:
+            raise SubtitleError("Missing upload body.")
         if content_length > MAX_UPLOAD_MB * 1024 * 1024:
             raise SubtitleError(
                 f"影片太大，目前上傳限制是 {MAX_UPLOAD_MB} MB。Render 免費方案記憶體較小，"
@@ -262,11 +365,15 @@ class SubtitleWebHandler(BaseHTTPRequestHandler):
         media_item = form["media"] if "media" in form else None
         if media_item is None or not getattr(media_item, "filename", ""):
             raise SubtitleError("Please upload a video or audio file.")
+        supplied_token = self.header_token() or self.get_field(form, "access_token")
+        if not token_is_valid(supplied_token):
+            self.send_text_error(HTTPStatus.UNAUTHORIZED, "存取密碼不正確。")
+            return
+        original_name = validate_upload(media_item.filename, getattr(media_item, "type", None))
 
         job_dir = WORK_DIR / uuid.uuid4().hex
         job_dir.mkdir(parents=True, exist_ok=True)
         try:
-            original_name = safe_filename(media_item.filename, "input.mp4")
             input_path = job_dir / original_name
             with input_path.open("wb") as target:
                 shutil.copyfileobj(media_item.file, target)

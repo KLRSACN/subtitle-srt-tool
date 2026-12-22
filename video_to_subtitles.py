@@ -80,9 +80,12 @@ def log(progress: ProgressCallback | None, message: str) -> None:
 def request_json(url: str, api_key: str, payload: dict[str, Any]) -> dict[str, Any]:
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
-        f"{url}?key={urllib.parse.quote(api_key)}",
+        url,
         data=body,
-        headers={"Content-Type": "application/json; charset=utf-8"},
+        headers={
+            "Content-Type": "application/json; charset=utf-8",
+            "x-goog-api-key": api_key,
+        },
         method="POST",
     )
     try:
@@ -97,9 +100,10 @@ def start_resumable_upload(path: Path, api_key: str, mime_type: str) -> str:
     metadata = {"file": {"display_name": path.name}}
     body = json.dumps(metadata).encode("utf-8")
     req = urllib.request.Request(
-        f"{API_BASE}/upload/v1beta/files?key={urllib.parse.quote(api_key)}",
+        f"{API_BASE}/upload/v1beta/files",
         data=body,
         headers={
+            "x-goog-api-key": api_key,
             "X-Goog-Upload-Protocol": "resumable",
             "X-Goog-Upload-Command": "start",
             "X-Goog-Upload-Header-Content-Length": str(path.stat().st_size),
@@ -158,7 +162,8 @@ def upload_file(path: Path, api_key: str, mime_type: str) -> dict[str, Any]:
 
 def get_file(api_key: str, file_name: str) -> dict[str, Any]:
     req = urllib.request.Request(
-        f"{API_BASE}/v1beta/{file_name}?key={urllib.parse.quote(api_key)}",
+        f"{API_BASE}/v1beta/{file_name}",
+        headers={"x-goog-api-key": api_key},
         method="GET",
     )
     try:

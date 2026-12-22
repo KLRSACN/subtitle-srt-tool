@@ -155,4 +155,4 @@ python web_server.py
 http://127.0.0.1:8000
 ```
 
-部署到公開網址請看 [DEPLOY.md](DEPLOY.md)。
+部署到公開網址請看 [DEPLOY.md](DEPLOY.md)。公開部署必須設定 `WEB_ACCESS_TOKEN`，使用者要在上傳頁輸入相同存取密碼；未設定時，非本機綁定的服務會拒絕轉換請求。預設每 IP 每小時最多 5 次，可用 `RATE_LIMIT_REQUESTS` 與 `RATE_LIMIT_WINDOW_SECONDS` 調整。
