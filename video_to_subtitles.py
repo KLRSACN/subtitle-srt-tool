@@ -276,12 +276,45 @@ def clean_srt(text: str) -> str:
     return text.strip() + "\n"
 
 
+_TIMESTAMP_RE = re.compile(
+    r"^(\d{2}):(\d{2}):(\d{2}),(\d{3})\s+-->\s+(\d{2}):(\d{2}):(\d{2}),(\d{3})$"
+)
+
+
+def _timestamp_ms(parts: tuple[str, ...]) -> int:
+    hours, minutes, seconds, millis = (int(part) for part in parts)
+    return ((hours * 60 + minutes) * 60 + seconds) * 1000 + millis
+
+
 def validate_srt(text: str) -> list[str]:
+    """Return human-readable warnings for common SRT structural problems."""
     warnings: list[str] = []
-    if "-->" not in text:
-        warnings.append("No SRT timestamp arrow was found. Please inspect the output.")
-    if not re.search(r"\d{2}:\d{2}:\d{2},\d{3}\s+-->\s+\d{2}:\d{2}:\d{2},\d{3}", text):
-        warnings.append("The timestamp format does not look like standard SRT.")
+    blocks = [block.strip() for block in re.split(r"\n\s*\n", text.strip()) if block.strip()]
+    if not blocks:
+        return ["SRT is empty. Please inspect the output."]
+    previous_end: int | None = None
+    for index, block in enumerate(blocks, start=1):
+        lines = block.splitlines()
+        if len(lines) < 2:
+            warnings.append(f"Cue {index}: incomplete block (needs number, timestamp, text).")
+            continue
+        if len(lines) == 2:
+            warnings.append(f"Cue {index}: subtitle text is empty.")
+        if lines[0].strip() != str(index):
+            warnings.append(f"Cue {index}: numbering is '{lines[0].strip()}', expected {index}.")
+        match = _TIMESTAMP_RE.match(lines[1].strip())
+        if not match:
+            warnings.append(f"Cue {index}: timestamp format is not standard SRT.")
+            continue
+        start = _timestamp_ms(match.groups()[:4])
+        end = _timestamp_ms(match.groups()[4:])
+        if end <= start:
+            warnings.append(f"Cue {index}: end time is not after start time.")
+        if previous_end is not None and start < previous_end:
+            warnings.append(f"Cue {index}: overlaps the previous cue.")
+        if len(lines) > 2 and not "".join(lines[2:]).strip():
+            warnings.append(f"Cue {index}: subtitle text is empty.")
+        previous_end = max(previous_end or 0, end)
     return warnings
 
 

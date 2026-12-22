@@ -56,7 +56,6 @@ Free
 GOOGLE_API_KEY=你的 Google API Key
 WEB_ACCESS_TOKEN=請自行設定一組長隨機密碼
 HOST=0.0.0.0
-PYTHON_VERSION=3.12.8
 MAX_UPLOAD_MB=300
 RATE_LIMIT_REQUESTS=5
 RATE_LIMIT_WINDOW_SECONDS=3600
@@ -64,15 +63,9 @@ RATE_LIMIT_WINDOW_SECONDS=3600
 
 Render 免費方案記憶體較小。若影片上傳後出現 502，建議先把 `MAX_UPLOAD_MB` 設成 `120` 或更低，並用較短影片測試。
 
-`PYTHON_VERSION=3.12.8` 很重要。Render 目前可能預設使用 Python 3.14，但 Python 3.14 移除了 `cgi`，會造成目前這版程式啟動失敗。
-
-專案也放了 `.python-version`，內容是：
-
-```text
-3.12.8
-```
-
-這是第二層保險。
+Web 版已不再使用 Python 3.13 移除的 `cgi` 模組（改串流 multipart 解析），
+不再鎖定 3.12。`.python-version` 仍保留 3.12.8 作為已知可運行的版本；
+升級 Python 前請先跑 `python -m unittest discover -s tests`。
 
 ## 重新部署
 
@@ -94,7 +87,7 @@ Clear build cache & deploy
 成功時應該會看到類似：
 
 ```text
-Using Python version 3.12.8
+Using Python version 3.12.8（或更新版本）
 Running 'python web_server.py'
 Subtitle web app running at http://0.0.0.0:8000
 ```

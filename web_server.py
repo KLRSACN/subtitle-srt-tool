@@ -8,7 +8,6 @@ server-side environment variable.
 
 from __future__ import annotations
 
-import cgi
 import hmac
 import os
 import shutil
@@ -203,7 +202,7 @@ INDEX_HTML = """<!doctype html>
     <main>
       <h1>Lidiya 實驗室專用字幕平台</h1>
       <p>上傳影片或音訊，系統會依檔名判斷內容，輸出繁體中文 SRT 字幕。</p>
-      <form method="post" action="/convert" enctype="multipart/form-data">
+      <form id="convert-form" method="post" action="/convert" enctype="multipart/form-data">
         <div class="grid">
           <label for="media">影片或音訊</label>
           <input id="media" name="media" type="file" accept="video/*,audio/*" required>
@@ -226,7 +225,35 @@ INDEX_HTML = """<!doctype html>
           <button type="submit">產生並下載 SRT</button>
         </div>
       </form>
-      <div class="status">大型影片可能需要幾分鐘。請保持頁面開啟，完成後瀏覽器會下載字幕檔。</div>
+      <div class="status" id="status">大型影片可能需要幾分鐘。請保持頁面開啟。</div>
+      <progress id="upload-progress" value="0" max="100" style="width:100%;margin-top:12px;display:none"></progress>
+      <div id="preview-wrap" style="display:none;margin-top:16px">
+        <label for="srt-preview">SRT 預覽（可直接修改後下載）</label>
+        <textarea id="srt-preview" rows="14" style="width:100%;margin-top:8px"></textarea>
+        <div class="actions"><button type="button" id="download-srt">下載 SRT</button></div>
+      </div>
+      <script>
+      const form=document.getElementById('convert-form'),statusEl=document.getElementById('status'),
+      bar=document.getElementById('upload-progress'),wrap=document.getElementById('preview-wrap'),
+      preview=document.getElementById('srt-preview');let downloadName='subtitle.srt';
+      form.addEventListener('submit',e=>{e.preventDefault();bar.style.display='block';bar.value=0;
+        statusEl.textContent='上傳中…';const xhr=new XMLHttpRequest();xhr.open('POST','/convert');
+        xhr.responseType='blob';
+        xhr.upload.onprogress=ev=>{if(ev.lengthComputable){bar.value=Math.round(ev.loaded/ev.total*100);
+          if(bar.value>=100)statusEl.textContent='上傳完成，轉換中，請保持頁面開啟…';}};
+        xhr.onload=async()=>{bar.style.display='none';const text=await xhr.response.text();
+          if(xhr.status!==200){statusEl.textContent=text;return;}
+          const cd=xhr.getResponseHeader('Content-Disposition')||'';
+          const m=cd.match(/filename="([^"]+)"/);if(m)downloadName=m[1];
+          preview.value=text;wrap.style.display='block';
+          statusEl.textContent='轉換完成，可預覽修改後下載。';};
+        xhr.onerror=()=>{bar.style.display='none';statusEl.textContent='連線失敗，請稍後再試。';};
+        xhr.send(new FormData(form));});
+      document.getElementById('download-srt').addEventListener('click',()=>{
+        const a=document.createElement('a');
+        a.href=URL.createObjectURL(new Blob([preview.value],{type:'application/x-subrip;charset=utf-8'}));
+        a.download=downloadName;a.click();URL.revokeObjectURL(a.href);});
+      </script>
     </main>
     <aside class="ad">右側廣告欄位</aside>
   </div>
@@ -287,6 +314,100 @@ class RateLimiter:
                 return False
             events.append(current)
             return True
+
+
+def _parse_content_disposition(value: str) -> dict[str, str]:
+    parts = [part.strip() for part in value.split(";")]
+    params: dict[str, str] = {}
+    for part in parts[1:]:
+        if "=" in part:
+            key, raw = part.split("=", 1)
+            params[key.strip().lower()] = raw.strip().strip('"')
+    return params
+
+
+def parse_multipart(stream, content_type: str, content_length: int, spool_dir: Path):
+    """Stream-parse multipart/form-data without the removed stdlib cgi module.
+
+    Small text fields are returned in memory; the media file is spooled to
+    spool_dir so large uploads do not sit in RAM.
+    Returns (fields, media) where media is {filename, content_type, path} or None.
+    """
+    boundary = None
+    for part in content_type.split(";"):
+        part = part.strip()
+        if part.startswith("boundary="):
+            boundary = part[len("boundary="):].strip().strip('"')
+    if not boundary:
+        raise SubtitleError("Missing multipart boundary.")
+    delimiter = b"--" + boundary.encode()
+    remaining = content_length
+    buffer = b""
+
+    def fill(minimum: int = 1) -> bool:
+        nonlocal buffer, remaining
+        while len(buffer) < minimum and remaining > 0:
+            chunk = stream.read(min(65536, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+            buffer += chunk
+        return bool(buffer)
+
+    def read_until(marker: bytes, sink=None) -> bytes:
+        """Consume up to marker; write preceding bytes to sink or return them."""
+        nonlocal buffer
+        collected = bytearray()
+        keep = len(marker) + 2
+        while True:
+            index = buffer.find(marker)
+            if index >= 0:
+                head, buffer = buffer[:index], buffer[index + len(marker):]
+                if sink is not None:
+                    sink.write(head)
+                    return b""
+                collected += head
+                return bytes(collected)
+            if len(buffer) > keep:
+                head, buffer = buffer[:-keep], buffer[-keep:]
+                if sink is not None:
+                    sink.write(head)
+                else:
+                    collected += head
+            if not fill(len(buffer) + 1):
+                raise SubtitleError("Truncated multipart upload.")
+
+    fill()
+    read_until(delimiter)  # preamble
+    fields: dict[str, str] = {}
+    media = None
+    while True:
+        fill(2)
+        if buffer.startswith(b"--"):
+            break
+        if buffer.startswith(b"\r\n"):
+            buffer = buffer[2:]
+        header_blob = read_until(b"\r\n\r\n").decode("utf-8", errors="replace")
+        headers = {}
+        for line in header_blob.split("\r\n"):
+            if ":" in line:
+                key, value = line.split(":", 1)
+                headers[key.strip().lower()] = value.strip()
+        params = _parse_content_disposition(headers.get("content-disposition", ""))
+        name = params.get("name", "")
+        filename = params.get("filename")
+        end_marker = b"\r\n" + delimiter
+        if filename:
+            spool_dir.mkdir(parents=True, exist_ok=True)
+            spool_path = spool_dir / ("upload" + Path(filename).suffix.lower())
+            with spool_path.open("wb") as sink:
+                read_until(end_marker, sink=sink)
+            media = {"filename": filename, "content_type": headers.get("content-type"), "path": spool_path}
+        else:
+            value = read_until(end_marker)
+            if name:
+                fields[name] = value.decode("utf-8", errors="replace")
+    return fields, media
 
 
 RATE_LIMITER = RateLimiter(RATE_LIMIT_REQUESTS, RATE_LIMIT_WINDOW_SECONDS)
@@ -361,41 +482,34 @@ class SubtitleWebHandler(BaseHTTPRequestHandler):
                 "建議先用較短影片或壓縮後再上傳。"
             )
 
-        form = cgi.FieldStorage(fp=self.rfile, headers=self.headers, environ={"REQUEST_METHOD": "POST"})
-        media_item = form["media"] if "media" in form else None
-        if media_item is None or not getattr(media_item, "filename", ""):
-            raise SubtitleError("Please upload a video or audio file.")
-        supplied_token = self.header_token() or self.get_field(form, "access_token")
-        if not token_is_valid(supplied_token):
-            self.send_text_error(HTTPStatus.UNAUTHORIZED, "存取密碼不正確。")
-            return
-        original_name = validate_upload(media_item.filename, getattr(media_item, "type", None))
-
         job_dir = WORK_DIR / uuid.uuid4().hex
         job_dir.mkdir(parents=True, exist_ok=True)
         try:
+            fields, media = parse_multipart(
+                self.rfile, self.headers.get("Content-Type", ""), content_length, job_dir
+            )
+            if media is None or not media["filename"]:
+                raise SubtitleError("Please upload a video or audio file.")
+            supplied_token = self.header_token() or fields.get("access_token", "")
+            if not token_is_valid(supplied_token):
+                self.send_text_error(HTTPStatus.UNAUTHORIZED, "存取密碼不正確。")
+                return
+            original_name = validate_upload(media["filename"], media["content_type"])
             input_path = job_dir / original_name
-            with input_path.open("wb") as target:
-                shutil.copyfileobj(media_item.file, target)
-
+            media["path"].replace(input_path)
             output_path = job_dir / f"{input_path.stem}.srt"
-            mode = self.get_field(form, "mode") or "broadcast"
+            mode = fields.get("mode") or "broadcast"
             if mode not in {"broadcast", "song"}:
                 mode = "broadcast"
-
-            max_chars_text = self.get_field(form, "max_chars") or "22"
             try:
-                max_chars = max(8, min(40, int(max_chars_text)))
+                max_chars = max(8, min(40, int(fields.get("max_chars") or "22")))
             except ValueError:
                 max_chars = 22
-
-            title = input_path.stem
-
             options = ConvertOptions(
                 video_path=input_path,
                 output_path=output_path,
                 api_key=api_key,
-                topic=f"Title: {title}",
+                topic=f"Title: {input_path.stem}",
                 language=DEFAULT_LANGUAGE,
                 glossary_path=None,
                 mode=mode,
@@ -406,16 +520,6 @@ class SubtitleWebHandler(BaseHTTPRequestHandler):
             self.send_file(output_path, download_name=output_path.name)
         finally:
             shutil.rmtree(job_dir, ignore_errors=True)
-
-    @staticmethod
-    def get_field(form: cgi.FieldStorage, name: str) -> str:
-        if name not in form:
-            return ""
-        item = form[name]
-        if isinstance(item, list):
-            item = item[0]
-        value = item.value
-        return value if isinstance(value, str) else ""
 
     def send_file(self, path: Path, download_name: str) -> None:
         data = path.read_bytes()

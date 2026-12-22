@@ -4,7 +4,7 @@
 
 支援兩種操作方式：
 
-- GUI 操控面板：適合日常使用
+- GUI 操控面板：規劃中（尚未納入此 repo，見下方說明）
 - 命令列：適合批次處理、未來接到其他系統
 - Web 上傳頁面：適合部署成網址使用
 
@@ -18,7 +18,6 @@
 - 專有名詞 / 術語表修正
 - 破音字、多音字、同音字語意修正
 - 歌曲 / 歌詞模式預留
-- GUI 操控面板
 - 命令列批次處理
 - 網頁上傳與下載 SRT
 
@@ -26,38 +25,13 @@
 
 如果 API key 曾經貼到聊天、文件或公開地方，建議重新產生一把新的金鑰，並停用舊金鑰。
 
-程式不會把金鑰寫進檔案。GUI 可以手動貼上金鑰，也可以讀取環境變數。
+程式不會把金鑰寫進檔案，只讀取環境變數。
 
-## 開啟 GUI
+## GUI 狀態
 
-最簡單的方式是雙擊：
-
-```text
-start_subtitle_gui.bat
-```
-
-PowerShell：
-
-```powershell
-python subtitle_gui.py
-```
-
-如果你的電腦找不到 `python`，可以使用 Codex 內建 Python：
-
-```powershell
-& "C:\Users\Administrator\.cache\codex-runtimes\codex-primary-runtime\dependencies\python\python.exe" subtitle_gui.py
-```
-
-GUI 裡可以設定：
-
-- 影片或音訊檔
-- 輸出 `.srt` 位置
-- 術語表
-- 模式：一般影片、教學/主題影片、植物照顧、歌曲/歌詞
-- 主題
-- 字幕語言
-- Gemini 模型
-- Google API Key
+`subtitle_gui.py` 與 `start_subtitle_gui.bat` 目前不在此 repo 內，無法直接開啟。
+日常使用請用下方 Web 版（本機或 Render 部署）或命令列；GUI 若要加入，
+應與 `video_to_subtitles.py` 共用核心並附上啟動檔一起提交。
 
 ## 命令列用法
 
