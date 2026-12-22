@@ -54,9 +54,12 @@ Free
 
 ```text
 GOOGLE_API_KEY=你的 Google API Key
+WEB_ACCESS_TOKEN=請自行設定一組長隨機密碼
 HOST=0.0.0.0
 PYTHON_VERSION=3.12.8
 MAX_UPLOAD_MB=300
+RATE_LIMIT_REQUESTS=5
+RATE_LIMIT_WINDOW_SECONDS=3600
 ```
 
 Render 免費方案記憶體較小。若影片上傳後出現 502，建議先把 `MAX_UPLOAD_MB` 設成 `120` 或更低，並用較短影片測試。
